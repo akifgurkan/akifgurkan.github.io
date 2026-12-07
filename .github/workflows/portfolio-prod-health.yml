@@ -1,0 +1,157 @@
+name: Portfolio PROD Health Check
+
+on:
+  schedule:
+    # 06:00 UTC = 09:00 in Türkiye. GitHub runs schedules from the default branch.
+    - cron: '0 6 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  health-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+
+    steps:
+      - name: Check the live portfolio
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          from contextlib import closing
+          from datetime import datetime, timezone
+          from html.parser import HTMLParser
+          from http.client import HTTPException, HTTPSConnection
+          from pathlib import Path
+          from time import perf_counter
+          from urllib.parse import urlsplit
+
+          URL = "https://akifgurkan.github.io/"
+          EXPECTED_TITLE = "Akif Gürkan | QA Engineer Portfolio"
+          EXPECTED_NAME = "Akif Gürkan"
+          SOCKET_TIMEOUT_SECONDS = 15
+
+
+          class PageHeadings(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.text_by_tag = {"title": [], "h1": []}
+                  self.active_tag = None
+                  self.parts = []
+
+              def handle_starttag(self, tag, attrs):
+                  if tag in self.text_by_tag:
+                      self.active_tag = tag
+                      self.parts = []
+
+              def handle_data(self, data):
+                  if self.active_tag is not None:
+                      self.parts.append(data)
+
+              def handle_endtag(self, tag):
+                  if tag == self.active_tag:
+                      text = "".join(self.parts)
+                      self.text_by_tag[tag].append(" ".join(text.split()))
+                      self.active_tag = None
+
+
+          def check(name, expected, actual, passed, error):
+              return {
+                  "name": name,
+                  "status": "PASS" if passed else "FAIL",
+                  "expected": expected,
+                  "actual": actual,
+                  "error": None if passed else error,
+              }
+
+
+          target = urlsplit(URL)
+          tested_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+          status_code = None
+          body = None
+          request_error = None
+          started = perf_counter()
+          try:
+              with closing(HTTPSConnection(target.netloc, timeout=SOCKET_TIMEOUT_SECONDS)) as connection:
+                  connection.request("GET", target.path)
+                  with connection.getresponse() as response:
+                      status_code = response.status
+                      body = response.read()
+          except TimeoutError as exc:
+              request_error = f"HTTP GET timed out (socket timeout: {SOCKET_TIMEOUT_SECONDS} s): {exc}"
+          except (OSError, HTTPException) as exc:
+              request_error = f"HTTP GET failed ({type(exc).__name__}): {exc}"
+          elapsed_ms = round((perf_counter() - started) * 1000, 2)
+
+          status_ok = status_code == 200
+          title = None
+          headings = None
+          if request_error:
+              content_error = "The HTTP GET failed before HTML checks."
+          elif not status_ok:
+              content_error = f"HTML checks require HTTP 200. Received HTTP {status_code}."
+          else:
+              content_error = None
+              page = PageHeadings()
+              try:
+                  page.feed(body.decode("utf-8"))
+                  page.close()
+              except (AssertionError, ValueError) as exc:
+                  content_error = f"HTML parse error ({type(exc).__name__}): {exc}"
+              else:
+                  title = next(iter(page.text_by_tag["title"]), None)
+                  headings = page.text_by_tag["h1"]
+
+          request_ok = request_error is None
+          checks = [
+              check("http_get", True, request_ok, request_ok, request_error),
+              check(
+                  "http_status_200", 200, status_code, status_ok,
+                  f"Expected HTTP 200, received HTTP {status_code}."
+                  if status_code is not None else "No HTTP status code was received.",
+              ),
+              check(
+                  "page_title", EXPECTED_TITLE, title, title == EXPECTED_TITLE,
+                  content_error or "Unexpected portfolio title.",
+              ),
+              check(
+                  "profile_name", EXPECTED_NAME, headings, EXPECTED_NAME in (headings or []),
+                  content_error or "The expected profile name was missing from the page's h1 headings.",
+              ),
+          ]
+          errors = [
+              {"check": item["name"], "message": item["error"]}
+              for item in checks
+              if item["status"] == "FAIL"
+          ]
+          report = {
+              "tested_at_utc": tested_at,
+              "url": URL,
+              "http_status_code": status_code,
+              "response_time_ms": elapsed_ms,
+              "total_checks": len(checks),
+              "pass_count": len(checks) - len(errors),
+              "fail_count": len(errors),
+              "result": "FAIL" if errors else "PASS",
+              "checks": checks,
+              "errors": errors,
+              "github_actions_run_id": os.environ["GITHUB_RUN_ID"],
+          }
+
+          Path("portfolio-prod-health-report.json").write_text(
+              json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
+          )
+          print(f'{report["result"]} | {report["pass_count"]}/{len(checks)} checks | {elapsed_ms} ms')
+          raise SystemExit(1 if errors else 0)
+          PYTHON
+
+      - name: Upload portfolio health report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: portfolio-prod-health-report
+          path: portfolio-prod-health-report.json
+          retention-days: 7
+          if-no-files-found: error
